@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include <stdbool.h>
+
 /*! Loop status */
 typedef enum
 {
@@ -17,3 +19,5 @@ int ftp_init(void);
 loop_status_t ftp_loop(void);
 void ftp_exit(void);
 void ftp_post_exit(void);
+/*! True while any session is inside a data transfer, used to poll faster. */
+bool ftp_has_active_transfer(void);

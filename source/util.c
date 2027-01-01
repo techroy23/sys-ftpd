@@ -11,6 +11,7 @@
 
 static bool inputThreadRunning = true;
 static bool paused = false;
+static bool pauseThreadStarted = false;
 static Mutex pausedMutex = 0;
 static Thread pauseThread;
 static HidNpadButton comboKeys[8] = {0};
@@ -26,8 +27,10 @@ void initPads()
     padInitializeAny(&pad);
 }
 
-void inputPoller()
+void inputPoller(void* unusedThreadArgument)
 {
+    (void)unusedThreadArgument;
+
     do
     {
         padUpdate(&pad);
@@ -118,7 +121,12 @@ Result pauseInit()
 
     rc = threadStart(&pauseThread);
     if (R_FAILED(rc))
+    {
+        threadClose(&pauseThread);
         goto exit;
+    }
+
+    pauseThreadStarted = true;
 
 exit:
     mutexUnlock(&pausedMutex);
@@ -127,9 +135,13 @@ exit:
 
 void pauseExit()
 {
+    if (!pauseThreadStarted)
+        return;
+
     inputThreadRunning = false;
     threadWaitForExit(&pauseThread);
     threadClose(&pauseThread);
+    pauseThreadStarted = false;
 }
 
 bool isPaused()

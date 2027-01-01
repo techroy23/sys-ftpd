@@ -16,6 +16,7 @@
 #include <malloc.h>
 #include <math.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -42,13 +43,15 @@
 
 #define POLL_UNKNOWN (~(POLLIN | POLLPRI | POLLOUT))
 
-#define XFER_BUFFERSIZE 0x4000
-#define SOCK_BUFFERSIZE 0x4000
-#define FILE_BUFFERSIZE 0x8000
+#define XFER_BUFFERSIZE 0x10000
+#define FILE_BUFFERSIZE 0x40000
 #define CMD_BUFFERSIZE 0x1000
 
 int LISTEN_PORT;
-//#define LISTEN_PORT 5000
+/* Default port when config.ini leaves it out or holds a bad value. 5111 keeps
+ * clear of the Sphaira / ftpsrv FTP (5000) and of ftpd (5001) on the same
+ * console. */
+#define DEFAULT_LISTEN_PORT 5111
 #ifdef _3DS
 #    define DATA_PORT (LISTEN_PORT + 1)
 #else
@@ -296,8 +299,8 @@ static in_port_t data_port = DATA_PORT;
 #endif
 /*! list of ftp sessions */
 static ftp_session_t* sessions = NULL;
-/*! socket buffersize */
-static int sock_buffersize = SOCK_BUFFERSIZE;
+/*! consecutive accept() failures on the listener, triggers a rebuild at 50 */
+static unsigned consecutive_accept_failures = 0;
 /*! server start time */
 static time_t start_time = 0;
 
@@ -351,31 +354,27 @@ ftp_set_socket_nonblocking(int fd)
  *
  *  @param[in] fd socket
  *
- *  @returns failure
+ *  @returns failure (always 0: options are best effort)
  */
 static int
 ftp_set_socket_options(int fd)
 {
     int rc;
+    int option = 1;
 
-    /* increase receive buffer size */
-    rc = setsockopt(fd, SOL_SOCKET, SO_RCVBUF,
-                    &sock_buffersize, sizeof(sock_buffersize));
+    /* Send small FTP replies and directory listings without Nagle delay.
+     * This mirrors the reference ftpsrv server that Sphaira ships. */
+    rc = setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &option, sizeof(option));
     if (rc != 0)
-    {
-        console_print(RED "setsockopt: SO_RCVBUF %d %s\n" RESET, errno, strerror(errno));
-        return -1;
-    }
+        console_print(RED "setsockopt: TCP_NODELAY %d %s\n" RESET, errno, strerror(errno));
 
-    /* increase send buffer size */
-    rc = setsockopt(fd, SOL_SOCKET, SO_SNDBUF,
-                    &sock_buffersize, sizeof(sock_buffersize));
-    if (rc != 0)
-    {
-        console_print(RED "setsockopt: SO_SNDBUF %d %s\n" RESET, errno, strerror(errno));
-        return -1;
-    }
-
+    /* Do not force SO_SNDBUF / SO_RCVBUF here. The buffer sizes come from the
+     * BSD socket configuration in main.c (4 KB initial, 64 KB maximum, grown
+     * on demand), the same values the Sphaira / ftpsrv server uses. Asking
+     * for a fixed 16 KB receive and send buffer per socket carved chunks out
+     * of the small shared buffer pool, so after a couple of large transfers
+     * the next PASV could not get buffer memory and was refused (451) until
+     * the old sockets finished tearing down. */
     return 0;
 }
 
@@ -422,7 +421,13 @@ ftp_closesocket(int fd,
             console_print(RED "poll: %d %s\n" RESET, errno, strerror(errno));
     }
 
-    /* set linger to 0 */
+    /* Close abortively so this end never enters the TIME_WAIT state. A TCP
+     * socket sitting in TIME_WAIT still owns its buffers in the BSD service
+     * for tens of seconds, and those buffers come out of the small shared
+     * socket pool the sysmodule registered; that is what made the next few
+     * PASV attempts fail with errno 105 (ENOBUFS) after a burst of large
+     * transfers. The waiting client has already finished reading (the poll
+     * above waits for its FIN), so the reset costs nothing. */
     struct linger linger;
     linger.l_onoff = 1;
     linger.l_linger = 0;
@@ -501,6 +506,9 @@ ftp_session_close_file(ftp_session_t* session)
         rc = fclose(session->fp);
         if (rc != 0)
             console_print(RED "fclose: %d %s\n" RESET, errno, strerror(errno));
+        /* Refresh the free-space figure once per closed file instead of on
+         * every 16 KB write chunk (see ftp_session_write_file). */
+        update_free_space();
     }
 
     session->fp = NULL;
@@ -682,7 +690,11 @@ ftp_session_write_file(ftp_session_t* session)
     /* adjust file position */
     session->filepos += rc;
 
-    update_free_space();
+    /* Do NOT call update_free_space() here: it runs statvfs("sdmc:/") on every
+     * chunk, and each statvfs is a round trip into the FS service. On a
+     * sysmodule that cost ~0.1 s per 16 KB chunk, capping uploads at about
+     * 100 KB/s. The free-space figure is refreshed once when the file closes
+     * (and on the commands that change space). */
     return rc;
 }
 
@@ -1237,7 +1249,11 @@ ftp_session_new(int listen_fd)
     new_fd = accept(listen_fd, (struct sockaddr*)&addr, &addrlen);
     if (new_fd < 0)
     {
-        console_print(RED "accept: %d %s\n" RESET, errno, strerror(errno));
+        /* Before the network is up (and while the pool is full) accept fails
+         * in bursts; log the first and every 25th so the SD log stays sane. */
+        static unsigned accept_log_counter = 0;
+        if (accept_log_counter++ % 25 == 0)
+            console_print(RED "accept: %d %s (%u)\n" RESET, errno, strerror(errno), accept_log_counter);
         return -1;
     }
 
@@ -1662,6 +1678,19 @@ ftp_session_poll(ftp_session_t* session)
         break;
 
     case DATA_CONNECT_STATE:
+        /* Never wait forever for the data connection. Besides a peer that
+         * forgot to connect, the BSD service can refuse the accepted socket
+         * when its buffer pool is briefly exhausted; without this the client
+         * hangs until its own timeout. Give the peer 5 seconds, then abort
+         * the transfer with a clean 425 so the client can retry. */
+        if (time(NULL) - session->timestamp > 5)
+        {
+            console_print(RED "data connection timed out\n" RESET);
+            ftp_session_set_state(session, COMMAND_STATE, CLOSE_PASV | CLOSE_DATA);
+            ftp_send_response(session, 425, "can't open data connection\r\n");
+            break;
+        }
+
         if (session->flags & SESSION_PASV)
         {
             /* we are waiting for a PASV connection */
@@ -1975,8 +2004,15 @@ int ftp_init(void)
 
     serv_addr.sin_addr.s_addr = INADDR_ANY;
     char str_port[100];
-    ini_gets("Port", "port:", "dummy", str_port, sizearray(str_port), CONFIGPATH);
+    ini_gets("Port", "port:", "5111", str_port, sizearray(str_port), CONFIGPATH);
     LISTEN_PORT = atoi(str_port);
+    if (LISTEN_PORT <= 0 || LISTEN_PORT > 0xFFFF)
+    {
+        /* Missing or malformed port in the config: fall back to the default
+         * instead of binding an ephemeral port the user cannot find. */
+        console_print(RED "invalid port '%s', using %d\n" RESET, str_port, DEFAULT_LISTEN_PORT);
+        LISTEN_PORT = DEFAULT_LISTEN_PORT;
+    }
     serv_addr.sin_port = htons(LISTEN_PORT);
 
     /* reuse address */
@@ -2039,6 +2075,22 @@ void ftp_exit(void)
     console_print(CYAN "Waiting for socketExit()...\n" RESET);
 }
 
+/*! True while any session is inside a data transfer.
+ *
+ * main() uses this to poll at a faster cadence (2 ms instead of 10 ms) while
+ * bytes are moving, which raises throughput without keeping the CPU awake
+ * when the server is idle. */
+bool
+ftp_has_active_transfer(void)
+{
+    for (ftp_session_t* session = sessions; session != NULL; session = session->next)
+    {
+        if (session->state == DATA_TRANSFER_STATE)
+            return true;
+    }
+    return false;
+}
+
 void ftp_post_exit(void)
 {
 }
@@ -2063,24 +2115,45 @@ ftp_loop(void)
     rc = poll(&pollinfo, 1, 0);
     if (rc < 0)
     {
-        /* wifi got disabled */
-        console_print(RED "poll: FAILED!\n" RESET);
-
-        if (errno == ENETDOWN)
-            return LOOP_RESTART;
-
-        console_print(RED "poll: %d %s\n" RESET, errno, strerror(errno));
-        return LOOP_EXIT;
+        /* Transient socket-layer errors happen around sleep/wake and when the
+         * Wi-Fi link drops. Rebuild the listener loop instead of exiting the
+         * whole sysmodule (main() waits a second before each restart). */
+        console_print(RED "poll: FAILED! errno=%d %s, restarting\n" RESET, errno, strerror(errno));
+        return LOOP_RESTART;
     }
     else if (rc > 0)
     {
         if (pollinfo.revents & POLLIN)
         {
-            /* we got a new client */
-            if (ftp_session_new(listenfd) != 0)
+            /* we got a new client.
+             *
+             * accept() can fail for two very different reasons: a momentary
+             * socket buffer shortage (retry is right, keep serving other
+             * clients) or a listener that went dead after the console woke
+             * from sleep (every accept fails with ECONNABORTED forever).
+             * Count consecutive failures: log the first one and every 50th,
+             * and rebuild the listener once they run on. */
+            if (ftp_session_new(listenfd) == 0)
             {
-                return LOOP_RESTART;
+                consecutive_accept_failures = 0;
             }
+            else
+            {
+                if (++consecutive_accept_failures == 1 || (consecutive_accept_failures % 50) == 0)
+                    console_print(RED "failed to set up new client (%u in a row), still serving\n" RESET, consecutive_accept_failures);
+
+                if (consecutive_accept_failures >= 50)
+                {
+                    console_print(YELLOW "listener stopped accepting, rebuilding it\n" RESET);
+                    consecutive_accept_failures = 0;
+                    return LOOP_RESTART;
+                }
+            }
+        }
+        else if (pollinfo.revents & (POLLERR | POLLHUP | POLLNVAL))
+        {
+            console_print(RED "listenfd: revents=0x%08X, rebuilding listener\n" RESET, pollinfo.revents);
+            return LOOP_RESTART;
         }
         else
         {
@@ -2487,10 +2560,11 @@ retrieve_transfer(ftp_session_t* session)
         session->buffersize = rc;
     }
 
-    /* send any pending data */
+    /* send any pending data; 16 KB per call instead of the old 4 KB keeps the
+     * IPC count down and lets a 64 KB socket buffer fill within one poll */
     size_t send_size = session->buffersize - session->bufferpos;
-    if (send_size > 0x1000)
-        send_size = 0x1000;
+    if (send_size > 0x10000)
+        send_size = 0x10000;
     rc = send(session->data_fd, session->buffer + session->bufferpos,
               send_size, 0);
     if (rc <= 0)
@@ -3461,12 +3535,21 @@ FTP_DECLARE(PASV)
     ftp_session_set_state(session, COMMAND_STATE, CLOSE_PASV | CLOSE_DATA);
     session->flags &= ~(SESSION_PASV | SESSION_PORT);
 
-    /* create a socket to listen on */
+    /* create a socket to listen on. socket() can fail with ENOBUFS (errno 105)
+     * while buffers of just-closed connections are still being returned to the
+     * shared BSD pool; give them a moment and retry rather than failing the
+     * transfer right away. */
     session->pasv_fd = socket(AF_INET, SOCK_STREAM, 0);
+    for (int retry = 0; session->pasv_fd < 0 && errno == ENOBUFS && retry < 5; ++retry)
+    {
+        console_print(YELLOW "socket: ENOBUFS, retry %d\n" RESET, retry + 1);
+        svcSleepThread(50000000L); /* 50 ms */
+        session->pasv_fd = socket(AF_INET, SOCK_STREAM, 0);
+    }
     if (session->pasv_fd < 0)
     {
         console_print(RED "socket: %d %s\n" RESET, errno, strerror(errno));
-        ftp_send_response(session, 451, "\r\n");
+        ftp_send_response(session, 451, "PASV socket failed (errno %d)\r\n", errno);
         return;
     }
 
@@ -3476,7 +3559,7 @@ FTP_DECLARE(PASV)
     {
         /* failed to set socket options */
         ftp_session_close_pasv(session);
-        ftp_send_response(session, 451, "\r\n");
+        ftp_send_response(session, 451, "PASV socket options failed\r\n");
         return;
     }
 
@@ -3497,7 +3580,7 @@ FTP_DECLARE(PASV)
         /* failed to bind */
         console_print(RED "bind: %d %s\n" RESET, errno, strerror(errno));
         ftp_session_close_pasv(session);
-        ftp_send_response(session, 451, "\r\n");
+        ftp_send_response(session, 451, "PASV bind failed\r\n");
         return;
     }
 
@@ -3508,7 +3591,7 @@ FTP_DECLARE(PASV)
         /* failed to listen */
         console_print(RED "listen: %d %s\n" RESET, errno, strerror(errno));
         ftp_session_close_pasv(session);
-        ftp_send_response(session, 451, "\r\n");
+        ftp_send_response(session, 451, "PASV listen failed\r\n");
         return;
     }
 
@@ -3523,7 +3606,7 @@ FTP_DECLARE(PASV)
             /* failed to get socket address */
             console_print(RED "getsockname: %d %s\n" RESET, errno, strerror(errno));
             ftp_session_close_pasv(session);
-            ftp_send_response(session, 451, "\r\n");
+            ftp_send_response(session, 451, "PASV getsockname failed\r\n");
             return;
         }
     }
@@ -3558,7 +3641,7 @@ FTP_DECLARE(PASV)
  */
 FTP_DECLARE(PORT)
 {
-    char *addrstr, *p, *portstr;
+    char *addrstr, *p, *portstr = NULL;
     int commas = 0, rc;
     short port = 0;
     unsigned long val;
@@ -3598,7 +3681,7 @@ FTP_DECLARE(PORT)
     }
 
     /* make sure we got the right number of values */
-    if (commas != 5)
+    if (commas != 5 || portstr == NULL)
     {
         free(addrstr);
         ftp_send_response(session, 501, "%s\r\n", strerror(EINVAL));
