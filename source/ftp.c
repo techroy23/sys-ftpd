@@ -40,6 +40,16 @@
 #include "console.h"
 #include "led.h"
 #include "util.h"
+#include "status.h"
+
+/* [HUD] enabled: -> on-screen Ultrahand toast while a transfer runs */
+static bool g_hud_enabled = true;
+
+void
+ftp_set_hud_enabled(bool enabled)
+{
+    g_hud_enabled = enabled;
+}
 
 #define POLL_UNKNOWN (~(POLLIN | POLLPRI | POLLOUT))
 
@@ -180,6 +190,15 @@ struct ftp_session_t
     uint64_t filesize; /*! persistent file size between callbacks */
     FILE* fp;          /*! persistent open file pointer between callbacks */
     DIR* dp;           /*! persistent open directory pointer between callbacks */
+    /* transfer status for the overlay (see status.h) */
+    bool xfer_is_upload;                     /*!< current file transfer goes PC -> console */
+    uint32_t xfer_files_done;                /*!< completed file transfers this session */
+    uint32_t xfer_listed_files;              /*!< files in the last directory listing */
+    uint32_t xfer_listed_done;               /*!< transfers completed since that listing */
+    uint32_t xfer_list_count;                /*!< entries counted in the listing in progress */
+    uint64_t xfer_session_bytes;             /*!< bytes of completed files this session */
+    char xfer_path[SYSFTPD_STATUS_PATH_LEN]; /*!< path of the current file */
+    char xfer_name[SYSFTPD_STATUS_NAME_LEN]; /*!< name of the current file */
     bool user_ok;
     bool pass_ok;
     bool led;
@@ -618,6 +637,9 @@ ftp_session_open_file_write(ftp_session_t* session,
         return -1;
     }
 
+    /* upload size is unknown to the server until the transfer ends */
+    session->filesize = 0;
+
     if (append)
         mode = "ab";
     else if (session->filepos != 0)
@@ -976,6 +998,48 @@ ftp_session_fill_dirent(ftp_session_t* session, const struct stat* st,
     return ftp_session_fill_dirent_type(session, st, path, len, NULL);
 }
 
+/*! Count one finished file transfer (226 sent) for the status overlay.
+ *
+ *  @param[in] session ftp session */
+/* Last completed counts, for the toast's closing summary: it is written after
+ * the session went idle, when the session state is no longer published. */
+static uint32_t g_notify_files_done = 0;
+static uint32_t g_notify_files_left = SYSFTPD_FILES_UNKNOWN;
+
+static void
+ftp_status_file_finished(ftp_session_t* session)
+{
+    session->xfer_files_done++;
+    session->xfer_session_bytes += session->filepos;
+
+    if (session->xfer_listed_files != SYSFTPD_FILES_UNKNOWN)
+    {
+        if (session->xfer_listed_done < session->xfer_listed_files)
+            session->xfer_listed_done++;
+        g_notify_files_left = session->xfer_listed_files - session->xfer_listed_done;
+    }
+    else
+    {
+        g_notify_files_left = SYSFTPD_FILES_UNKNOWN;
+    }
+    g_notify_files_done = session->xfer_files_done;
+}
+
+/*! Record the number of entries of a finished directory listing. The overlay
+ *  uses it as the "files left" estimate for the transfers that follow.
+ *
+ *  @param[in] session ftp session */
+static void
+ftp_status_listing_finished(ftp_session_t* session)
+{
+    if (session->dir_mode == XFER_DIR_LIST || session->dir_mode == XFER_DIR_NLST ||
+        session->dir_mode == XFER_DIR_MLSD)
+    {
+        session->xfer_listed_files = session->xfer_list_count;
+        session->xfer_listed_done = 0;
+    }
+}
+
 /*! transfer loop
  *
  *  Try to transfer as much data as the sockets will allow without blocking
@@ -1268,6 +1332,7 @@ ftp_session_new(int listen_fd)
         ftp_closesocket(new_fd, true);
         return -1;
     }
+    session->xfer_listed_files = SYSFTPD_FILES_UNKNOWN;
 
     /* initialize session */
     strcpy(session->cwd, "/");
@@ -2335,6 +2400,7 @@ list_transfer(ftp_session_t* session)
         {
             /* we already sent the file's listing */
             ftp_session_set_state(session, COMMAND_STATE, CLOSE_PASV | CLOSE_DATA);
+            ftp_status_listing_finished(session);
             ftp_send_response(session, rc, "OK\r\n");
             return LOOP_EXIT;
         }
@@ -2345,6 +2411,7 @@ list_transfer(ftp_session_t* session)
         {
             /* we have exhausted the directory listing */
             ftp_session_set_state(session, COMMAND_STATE, CLOSE_PASV | CLOSE_DATA);
+            ftp_status_listing_finished(session);
             ftp_send_response(session, rc, "OK\r\n");
             return LOOP_EXIT;
         }
@@ -2352,6 +2419,10 @@ list_transfer(ftp_session_t* session)
         /* TODO I think we are supposed to return entries for . and .. */
         if (strcmp(dent->d_name, ".") == 0 || strcmp(dent->d_name, "..") == 0)
             return LOOP_CONTINUE;
+
+        /* count the entries for the overlay's files-left estimate */
+        if (session->dir_mode != XFER_DIR_STAT)
+            session->xfer_list_count++;
 
         /* check if this was a NLST */
         if (session->dir_mode == XFER_DIR_NLST)
@@ -2551,7 +2622,10 @@ retrieve_transfer(ftp_session_t* session)
             if (rc < 0)
                 ftp_send_response(session, 451, "Failed to read file\r\n");
             else
+            {
+                ftp_status_file_finished(session);
                 ftp_send_response(session, 226, "OK\r\n");
+            }
             return LOOP_EXIT;
         }
 
@@ -2617,7 +2691,10 @@ store_transfer(ftp_session_t* session)
             ftp_session_set_state(session, COMMAND_STATE, CLOSE_PASV | CLOSE_DATA);
 
             if (rc == 0)
+            {
+                ftp_status_file_finished(session);
                 ftp_send_response(session, 226, "OK\r\n");
+            }
             else
                 ftp_send_response(session, 426, "Connection broken during transfer\r\n");
             return LOOP_EXIT;
@@ -2688,6 +2765,15 @@ ftp_xfer_file(ftp_session_t* session,
         return;
     }
 
+    /* remember the file for the status overlay */
+    snprintf(session->xfer_path, sizeof(session->xfer_path), "%s", session->buffer);
+    {
+        const char* base_name = strrchr(session->buffer, '/');
+        snprintf(session->xfer_name, sizeof(session->xfer_name), "%s",
+                 base_name != NULL ? base_name + 1 : session->buffer);
+    }
+    session->xfer_is_upload = (mode != XFER_FILE_RETR);
+
     if (session->flags & (SESSION_PORT | SESSION_PASV))
     {
         ftp_session_set_state(session, DATA_CONNECT_STATE, CLOSE_DATA);
@@ -2754,6 +2840,7 @@ ftp_xfer_dir(ftp_session_t* session,
     session->transfer = list_transfer;
     session->buffersize = 0;
     session->bufferpos = 0;
+    session->xfer_list_count = 0;
 
     if (strlen(args) > 0)
     {
@@ -4323,4 +4410,532 @@ void user_pass_not_set(ftp_session_t* session)
     ftp_session_set_state(session, COMMAND_STATE, CLOSE_PASV | CLOSE_DATA);
     ftp_send_response(session, 430, "User or password are not set. They must be set in /config/sys-ftpd/config.ini\r\n");
     ftp_session_close_cmd(session);
+}
+
+/* ---- Ultrahand live notification (on-screen HUD without opening a menu) ----
+ *
+ * Ultrahand renders any .notify JSON dropped into
+ * sdmc:/config/ultrahand/notifications/ as a toast over the running app, so a
+ * sysmodule can show a HUD on its own. With "update": true the toast follows
+ * its file: rewriting the same file swaps the text in place (README of the
+ * format: NOTIFICATIONS.md in ppkantorski/libultrahand).
+ *
+ * While a file transfer runs this file is rewritten about three times a
+ * second with the same fields the status overlay page shows. When the
+ * transfer ends it is rewritten once with "update": false so Ultrahand times
+ * it out; if the user dismisses the toast the file is gone and we stop
+ * rewriting it until the next transfer.
+ */
+#if defined(__SWITCH__)
+#define SYSFTPD_NOTIFY_DIR "sdmc:/config/ultrahand/notifications"
+
+static char g_notify_path[192];
+static bool g_notify_posted = false; /* a live toast file exists for this transfer */
+static uint64_t g_notify_last_write_ns = 0;
+
+static void ftp_notify_escape(char* dst, size_t cap, const char* src)
+{
+    size_t out = 0;
+    for (const char* p = src; *p != '\0' && out + 2 < cap; ++p)
+    {
+        const char c = *p;
+        if (c == '"' || c == '\\')
+        {
+            dst[out++] = '\\';
+            dst[out++] = c;
+        }
+        else if ((unsigned char)c >= 0x20)
+        {
+            dst[out++] = c;
+        }
+    }
+    dst[out] = '\0';
+}
+
+static void ftp_notify_format_bytes(char* out, size_t cap, uint64_t bytes)
+{
+    if (bytes < 1024ULL)
+        snprintf(out, cap, "%llu B", (unsigned long long)bytes);
+    else if (bytes < 1024ULL * 1024ULL)
+        snprintf(out, cap, "%.0f KB", (double)bytes / 1024.0);
+    else if (bytes < 1024ULL * 1024ULL * 1024ULL)
+        snprintf(out, cap, "%.1f MB", (double)bytes / (1024.0 * 1024.0));
+    else
+        snprintf(out, cap, "%.2f GB", (double)bytes / (1024.0 * 1024.0 * 1024.0));
+}
+
+/* Speed in megabits per second (network convention: 1 Mbps = 1e6 bit/s). */
+static void ftp_notify_format_bitrate(char* out, size_t cap, uint64_t bytes_per_sec)
+{
+    const double bits = (double)bytes_per_sec * 8.0;
+    if (bits < 1000.0)
+        snprintf(out, cap, "%.0f bps", bits);
+    else if (bits < 1000000.0)
+        snprintf(out, cap, "%.0f Kbps", bits / 1000.0);
+    else if (bits < 1000000000.0)
+        snprintf(out, cap, "%.1f Mbps", bits / 1000000.0);
+    else
+        snprintf(out, cap, "%.2f Gbps", bits / 1000000000.0);
+}
+
+/* Builds the JSON for the toast. `final` writes the closing summary
+ * ("update": false) that times out after its duration.
+ *
+ * The toast box is 448 px wide on a 1280 px screen and Ultrahand fixes that
+ * width (NOTIF_WIDTH in libtesla); the .notify format has no width key. So
+ * the fields are packed into three rows that fit it:
+ *   1. title: state, percentage and files left (bold, updated in place)
+ *   2. the full path, which also carries the file name
+ *   3. ASCII bar, bytes done / total, speed, ETA (or bytes sent + speed for
+ *      uploads, whose size FTP never tells the server)
+ * "scroll": true stays on so a path or line a bit too long scrolls sideways
+ * instead of wrapping into more rows. */
+static int ftp_notify_json(char* json, size_t cap, const sysftpd_transfer_status_t* st, bool final)
+{
+    char path[320];
+    ftp_notify_escape(path, sizeof(path), st->path[0] ? st->path : "-");
+
+    char done[40], size[40], speed[40];
+    ftp_notify_format_bytes(done, sizeof(done), st->file_done);
+    ftp_notify_format_bytes(size, sizeof(size), st->file_size);
+    ftp_notify_format_bitrate(speed, sizeof(speed), st->speed_bytes_per_sec);
+
+    const bool have_size = st->file_size > 0;
+
+    /* 10 cell ASCII progress bar, fits any font */
+    char bar[16];
+    int filled = 0;
+    if (have_size)
+        filled = (int)((st->file_done * 10ULL) / st->file_size);
+    if (filled > 10)
+        filled = 10;
+    bar[0] = '[';
+    for (int i = 0; i < 10; ++i)
+        bar[1 + i] = i < filled ? '#' : '-';
+    bar[11] = ']';
+    bar[12] = '\0';
+
+    /* row 1: title */
+    char title[96];
+    if (final)
+    {
+        snprintf(title, sizeof(title), "sys-ftpd \xc2\xb7 Finished");
+    }
+    else if (st->is_upload)
+    {
+        if (st->files_left == SYSFTPD_FILES_UNKNOWN)
+            snprintf(title, sizeof(title), "sys-ftpd \xc2\xb7 Uploading");
+        else
+            snprintf(title, sizeof(title), "sys-ftpd \xc2\xb7 Uploading \xc2\xb7 left %u", (unsigned)st->files_left);
+    }
+    else
+    {
+        char percent[16] = "";
+        if (have_size)
+        {
+            u64 pct = (st->file_done * 100ULL) / st->file_size;
+            if (pct > 100)
+                pct = 100;
+            snprintf(percent, sizeof(percent), " %llu%%", (unsigned long long)pct);
+        }
+        if (st->files_left == SYSFTPD_FILES_UNKNOWN)
+            snprintf(title, sizeof(title), "sys-ftpd \xc2\xb7 Downloading%s", percent);
+        else
+            snprintf(title, sizeof(title), "sys-ftpd \xc2\xb7 Downloading%s \xc2\xb7 left %u", percent, (unsigned)st->files_left);
+    }
+
+    /* row 2: bytes / speed / time left */
+    char stats[160];
+    if (final)
+    {
+        char files[64] = "";
+        if (st->files_left == SYSFTPD_FILES_UNKNOWN)
+            snprintf(files, sizeof(files), "%u done", (unsigned)st->files_done);
+        else
+            snprintf(files, sizeof(files), "left %u (%u done)", (unsigned)st->files_left, (unsigned)st->files_done);
+        if (have_size)
+            snprintf(stats, sizeof(stats), "%s/%s \xc2\xb7 %s", done, size, files);
+        else
+            snprintf(stats, sizeof(stats), "%s sent \xc2\xb7 %s", done, files);
+    }
+    else if (st->is_upload)
+    {
+        snprintf(stats, sizeof(stats), "%s sent \xc2\xb7 %s", done, st->speed_bytes_per_sec > 0 ? speed : (char*)"-");
+    }
+    else if (have_size)
+    {
+        char eta[32] = "-";
+        if (st->speed_bytes_per_sec > 0 && st->file_done < st->file_size)
+            snprintf(eta, sizeof(eta), "%llu s", (unsigned long long)((st->file_size - st->file_done) / st->speed_bytes_per_sec));
+        snprintf(stats, sizeof(stats), "%s %s/%s \xc2\xb7 %s \xc2\xb7 ETA %s", bar, done, size,
+                 st->speed_bytes_per_sec > 0 ? speed : "-", eta);
+    }
+    else
+    {
+        snprintf(stats, sizeof(stats), "%s sent", done);
+    }
+
+    return snprintf(json, cap,
+                    "{\n"
+                    "    \"title\": \"%s\",\n"
+                    "    \"text\": \"%s\\n%s\",\n"
+                    "    \"font_size\": 18,\n"
+                    "    \"duration\": 5000,\n"
+                    "    \"priority\": 30,\n"
+                    "    \"silent\": true,\n"
+                    "    \"scroll\": true,\n"
+                    "    \"update\": %s,\n"
+                    "    \"live_timeout\": 12000\n"
+                    "}\n",
+                    title, path, stats, final ? "false" : "true");
+}
+
+static bool ftp_notify_directory_exists(void)
+{
+    struct stat st;
+    return stat(SYSFTPD_NOTIFY_DIR, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static bool ftp_notify_file_listed(const char* path)
+{
+    const char* base = strrchr(path, '/');
+    if (base == NULL)
+        return false;
+    base++;
+    bool found = false;
+    DIR* dir = opendir(SYSFTPD_NOTIFY_DIR);
+    if (dir != NULL)
+    {
+        struct dirent* ent;
+        while ((ent = readdir(dir)) != NULL)
+        {
+            if (strcmp(ent->d_name, base) == 0)
+            {
+                found = true;
+                break;
+            }
+        }
+        closedir(dir);
+    }
+    return found;
+}
+
+/* Post a new live toast: write "<name>.tmp" then rename, so Ultrahand never
+ * reads a half-written file. */
+static bool ftp_notify_post(const char* json, int len, uint64_t tick)
+{
+    snprintf(g_notify_path, sizeof(g_notify_path), "%s/sys-ftpd-%llu.notify", SYSFTPD_NOTIFY_DIR,
+             (unsigned long long)tick);
+    char tmp[sizeof(g_notify_path) + 8];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", g_notify_path);
+    FILE* fp = fopen(tmp, "wb");
+    if (fp == NULL)
+        return false;
+    setvbuf(fp, NULL, _IONBF, 0);
+    fwrite(json, 1, (size_t)len, fp);
+    fclose(fp);
+    if (rename(tmp, g_notify_path) != 0)
+    {
+        unlink(tmp);
+        return false;
+    }
+    return true;
+}
+
+/* Rewrite the shown toast in place. A file opened for writing cannot be
+ * written past its current end on Horizon, so truncate first. */
+static bool ftp_notify_rewrite(const char* json, int len)
+{
+    FILE* fp = fopen(g_notify_path, "r+b");
+    if (fp == NULL)
+        return false;
+    setvbuf(fp, NULL, _IONBF, 0);
+    ftruncate(fileno(fp), len);
+    fwrite(json, 1, (size_t)len, fp);
+    fclose(fp);
+    return true;
+}
+
+/* Live notifications ("update": true) are supported from Ultrahand 2.7.0 on.
+ * Ourselves we cannot ask Ultrahand its version, but its overlay binary
+ * carries the notification keys it parses, so look for the newest one
+ * ("live_timeout") in sdmc:/switch/.overlays/ovlmenu.ovl. Checked once per
+ * boot, on the first toast. */
+static bool ftp_notify_live_supported(void)
+{
+    static int cached = -1;
+    if (cached >= 0)
+        return cached != 0;
+    cached = 0;
+
+    FILE* fp = fopen("sdmc:/switch/.overlays/ovlmenu.ovl", "rb");
+    if (fp != NULL)
+    {
+        const char key[] = "live_timeout";
+        const size_t key_len = sizeof(key) - 1;
+        static char chunk[16384];
+        size_t matched = 0;
+        size_t got;
+        while ((got = fread(chunk, 1, sizeof(chunk), fp)) > 0 && cached == 0)
+        {
+            for (size_t i = 0; i < got; ++i)
+            {
+                if (chunk[i] == key[matched])
+                {
+                    if (++matched == key_len)
+                    {
+                        cached = 1;
+                        break;
+                    }
+                }
+                else
+                {
+                    matched = chunk[i] == key[0] ? 1 : 0;
+                }
+            }
+        }
+        fclose(fp);
+    }
+    return cached != 0;
+}
+
+/* A rewrite failed and the file is no longer listed in the folder. Whose move:
+ *  - live-capable Ultrahand: the user dismissed the toast. Stay down.
+ *  - older Ultrahand (before 2.7.0, no "update" support): it showed the file
+ *    as a plain toast, timed it out and deleted it. Post a fresh one with the
+ *    current numbers so the HUD stays on screen while the transfer runs. */
+static bool ftp_notify_after_loss(const sysftpd_transfer_status_t* st)
+{
+    if (ftp_notify_live_supported())
+        return false;
+    char json[1400];
+    const int len = ftp_notify_json(json, sizeof(json), st, false);
+    return ftp_notify_post(json, len, armGetSystemTick());
+}
+
+/* Called from ftp_status_publish once the status record is built.
+ * `status.active` tells whether a file transfer is running now. */
+static void ftp_notify_tick(const sysftpd_transfer_status_t* status, uint64_t now_ns)
+{
+    if (!g_hud_enabled)
+    {
+        /* HUD turned off (config.ini edited or the overlay page toggle): take a
+         * live toast down at once and stop updating it. */
+        if (g_notify_posted)
+        {
+            if (g_notify_path[0] != '\0')
+                remove(g_notify_path);
+            g_notify_posted = false;
+            g_notify_path[0] = '\0';
+        }
+        return;
+    }
+    /* A batch of files has short gaps between them (226 sent, next STOR/RETR a
+     * few ms later). Closing the toast on every gap would queue one summary per
+     * file, so the toast stays live until the line has been quiet for 2 s. */
+    constexpr uint64_t kIdleGraceNs = 2000000000ULL;
+
+    static uint64_t last_active_ns = 0;
+    static sysftpd_transfer_status_t last_active;
+    static bool notify_dismissed = false; /* the user took this transfer's toast down */
+
+    const bool active = status->active != 0;
+
+    if (active)
+    {
+        last_active = *status;
+        last_active_ns = now_ns;
+
+        if (!g_notify_posted && !notify_dismissed)
+        {
+            g_notify_files_done = status->files_done;
+            g_notify_files_left = status->files_left;
+
+            /* first bytes of a transfer: post a fresh live toast */
+            if (ftp_notify_directory_exists())
+            {
+                char json[1400];
+                const int len = ftp_notify_json(json, sizeof(json), status, false);
+                if (ftp_notify_post( json, len, armGetSystemTick()))
+                {
+                    g_notify_posted = true;
+                    g_notify_last_write_ns = now_ns;
+                }
+            }
+        }
+        else if (now_ns - g_notify_last_write_ns >= 300000000ULL)
+        {
+            /* live update, about three times a second (Ultrahand polls every 300 ms) */
+            char json[1400];
+            const int len = ftp_notify_json(json, sizeof(json), status, false);
+            if (ftp_notify_rewrite(json, len))
+                g_notify_last_write_ns = now_ns;
+            else if (!ftp_notify_file_listed(g_notify_path))
+            {
+                if (ftp_notify_after_loss(status))
+                    g_notify_last_write_ns = now_ns;
+                else
+                {
+                    /* dismissed on a live-capable Ultrahand: do not recreate it
+                     * until the next transfer */
+                    g_notify_posted = false;
+                    g_notify_path[0] = '\0';
+                    notify_dismissed = true;
+                }
+            }
+        }
+        return;
+    }
+
+    /* no transfer running now */
+    if (g_notify_posted)
+    {
+        if (now_ns - last_active_ns < kIdleGraceNs)
+        {
+            /* keep the live toast as it is; a new file may start any moment */
+            if (now_ns - g_notify_last_write_ns >= 300000000ULL)
+            {
+                char json[1400];
+                const int len = ftp_notify_json(json, sizeof(json), &last_active, false);
+                if (ftp_notify_rewrite(json, len))
+                    g_notify_last_write_ns = now_ns;
+                else if (!ftp_notify_file_listed(g_notify_path))
+                {
+                    if (ftp_notify_after_loss(&last_active))
+                        g_notify_last_write_ns = now_ns;
+                    else
+                    {
+                        g_notify_posted = false;
+                        g_notify_path[0] = '\0';
+                        notify_dismissed = true;
+                    }
+                }
+            }
+            return;
+        }
+
+        /* quiet for 2 s: closing summary, then Ultrahand times the toast out */
+        last_active.files_done = g_notify_files_done;
+        last_active.files_left = g_notify_files_left;
+        char json[1400];
+        const int len = ftp_notify_json(json, sizeof(json), &last_active, true);
+        if (!ftp_notify_rewrite(json, len) && !ftp_notify_live_supported())
+        {
+            /* older Ultrahand deleted the toast file when its 5 s ran out: post
+             * the summary as its own notification so the result still shows */
+            (void)ftp_notify_post(json, len, armGetSystemTick());
+        }
+        g_notify_posted = false;
+        g_notify_path[0] = '\0';
+    }
+    notify_dismissed = false; /* a later transfer gets a fresh toast */
+}
+#endif
+
+/*! Publish transfer state for the overlay (see status.h).
+ *
+ *  Called from the main loop; at most every 100 ms. While a file transfer is
+ *  running the status file is rewritten every 250 ms, plus once on each state
+ *  change (transfer start, transfer end). */
+void
+ftp_status_publish(void)
+{
+#if defined(__SWITCH__)
+    static uint64_t last_call_ns = 0;
+    static sysftpd_transfer_status_t published;
+    static uint64_t last_write_ns = 0;
+    static const ftp_session_t* speed_session = NULL;
+    static uint64_t speed_prev_bytes = 0;
+    static uint64_t speed_prev_ns = 0;
+    static uint64_t speed_ewma = 0;
+
+    uint64_t now_ns = armTicksToNs(armGetSystemTick());
+    if (now_ns - last_call_ns < 100000000ULL)
+        return;
+    last_call_ns = now_ns;
+
+    /* Re-read [HUD] enabled: every 2 s, so the toggle on the overlay page applies
+     * without rebooting the console. */
+    static uint64_t hud_config_checked_ns = 0;
+    if (now_ns - hud_config_checked_ns >= 2000000000ULL)
+    {
+        hud_config_checked_ns = now_ns;
+        char hud_value[8];
+        ini_gets("HUD", "enabled:", "1", hud_value, sizeof(hud_value), CONFIGPATH);
+        ftp_set_hud_enabled(hud_value[0] == '1');
+    }
+
+    ftp_session_t* active = NULL;
+    for (ftp_session_t* session = sessions; session != NULL; session = session->next)
+    {
+        if (session->state == DATA_TRANSFER_STATE &&
+            (session->transfer == retrieve_transfer || session->transfer == store_transfer))
+        {
+            active = session;
+            break;
+        }
+    }
+
+    sysftpd_transfer_status_t status;
+    memset(&status, 0, sizeof(status));
+    status.magic = SYSFTPD_STATUS_MAGIC;
+    status.version = SYSFTPD_STATUS_VERSION;
+    status.written_tick_ns = now_ns;
+    status.files_left = SYSFTPD_FILES_UNKNOWN;
+
+    if (active != NULL)
+    {
+        status.active = 1;
+        status.is_upload = active->xfer_is_upload ? 1u : 0u;
+        status.file_size = active->filesize;
+        status.file_done = active->filepos;
+        status.session_done_bytes = active->xfer_session_bytes + active->filepos;
+        status.files_done = active->xfer_files_done;
+        if (active->xfer_listed_files != SYSFTPD_FILES_UNKNOWN)
+        {
+            status.files_left = active->xfer_listed_done < active->xfer_listed_files
+                                    ? active->xfer_listed_files - active->xfer_listed_done
+                                    : 0;
+        }
+        snprintf(status.path, sizeof(status.path), "%s", active->xfer_path);
+        snprintf(status.name, sizeof(status.name), "%s", active->xfer_name);
+
+        /* smoothed bytes per second, computed from the progress of this file */
+        if (speed_session == active && now_ns > speed_prev_ns)
+        {
+            uint64_t delta = active->filepos > speed_prev_bytes ? active->filepos - speed_prev_bytes : 0;
+            uint64_t instance = (delta * 1000000000ULL) / (now_ns - speed_prev_ns);
+            speed_ewma = speed_ewma == 0 ? instance : (speed_ewma * 7 + instance) / 8;
+        }
+        else
+        {
+            speed_session = active;
+            speed_ewma = 0;
+        }
+        speed_prev_bytes = active->filepos;
+        speed_prev_ns = now_ns;
+        status.speed_bytes_per_sec = speed_ewma;
+    }
+    else
+    {
+        speed_session = NULL;
+        speed_ewma = 0;
+    }
+
+    bool state_changed = status.active != published.active;
+    bool periodic = status.active && now_ns - last_write_ns >= 250000000ULL;
+    if (state_changed || periodic)
+    {
+        FILE* fp = fopen(SYSFTPD_STATUS_PATH_SDMC, "wb");
+        if (fp != NULL)
+        {
+            fwrite(&status, sizeof(status), 1, fp);
+            fclose(fp);
+            published = status;
+            last_write_ns = now_ns;
+        }
+    }
+
+    ftp_notify_tick(&status, now_ns);
+#endif
 }

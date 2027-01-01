@@ -2,11 +2,20 @@
 
 A lightweight FTP server for the Nintendo Switch that runs in the background as a system module (sysmodule). It keeps running while you play games, so you can browse, copy and delete files on the SD card from any computer on the same network.
 
-This fork (version 1.1.0) is built for current firmware: tested on firmware 23.6.0 with Atmosphère 1.12.3 and libnx 4.12.0.
+This fork (version 1.1.1) is built for current firmware: tested on firmware 23.6.0 with Atmosphère 1.12.3 and libnx 4.12.0.
 
 Program ID: **420000000000000E**
 
-## What is new in 1.1.0
+## What is new in 1.1.1
+
+- New overlay page `sys-ftpd.ovl` (copy it to `/switch/.overlays/`): a live transfer HUD with state + percentage, progress bar, bytes done / total, speed, time left, files left, file name and full path. It also carries the On-screen toast toggle.
+- On-screen HUD toast while a transfer runs. Ultrahand shows it over any screen, no menu to open (live notification, same look and font size as tailscale-nx's "Connected" toast). Needs Ultrahand 2.7.0 or newer for in-place updates; on older builds a fresh toast is posted whenever the old one times out, so the HUD stays up for the whole transfer.
+- New `[HUD] enabled:=1` config key to turn the toast on or off, plus an On-screen toast toggle on the overlay page. sys-ftpd re-reads the key every 2 seconds, so toggling applies without rebooting.
+- Transfer speeds are shown in Mbps (megabits per second); sizes stay in KB / MB / GB.
+- The overlay page is built with ppkantorski/libultrahand (the libtesla Ultrahand uses), vendored as a git submodule under `ovl/lib/libultrahand`. Details in "Transfer status overlay (.ovl)" below.
+
+## What was new in 1.1.0
+
 
 - Builds and boots on firmware 23.6.0 / Atmosphère 1.12.3 (libnx 4.12.0, new `threadCreate` signature).
 - Fixed the boot crash `2345-0002` (`LibnxError_OutOfMemory`). The BSD socket pool is allocated from the sysmodule heap, and the heap was too small for the pool. The heap is now 2.75 MB and holds a 2 MB pool, with automatic fallback to 1 MB and 512 KB pools if the console refuses a size.
@@ -84,6 +93,11 @@ transfer:=1
 # led:=0 -> no LED flash on connect
 # transfer:=1 -> LED blinks while a data transfer is running (default)
 # transfer:=0 -> no LED blink during transfers
+
+[HUD]
+enabled:=1
+# enabled:=1 -> Ultrahand shows an on-screen toast while a data transfer runs (default)
+# enabled:=0 -> no on-screen toast (the overlay page still shows the transfer)
 ```
 
 ## Features in detail
@@ -118,6 +132,62 @@ Waiting for socketExit()...
 ### Access over Tailscale
 
 Install [tailscale-nx](https://github.com/UnderwaterOverground/tailscale-nx) and set `mitm=homebrew,sys-ftpd` in `sdmc:/config/tailscale-nx/config.ini`, then reboot. tailscale-nx takes over sys-ftpd's sockets at boot, so the server is also reachable at the console's tailnet address or hostname (`ftp://nintendo-switch:5111` by default), besides the local network. No sys-ftpd settings need changing: the listen socket already binds all interfaces, and PASV replies use the address the client connected to.
+
+## Transfer status overlay (.ovl)
+
+Two ways to see a transfer: a toast that shows up on its own, and a page you open when you want the details.
+
+### On-screen toast while a transfer runs (Ultrahand notifications)
+
+No menu to open. Ultrahand draws a toast over whatever is on screen when a `.notify` file appears in `sdmc:/config/ultrahand/notifications/`. While a file transfer runs, sys-ftpd posts a live one (font 18, dark Ultrahand frame, same look as tailscale-nx's "Connected" toast) and rewrites it about three times a second:
+
+```
+sys-ftpd · Downloading 45% · left 3          (title, bold)
+/switch/file.nsp                             (full path, carries the name)
+[#####-----] 12.3/27.0 MB · 89.6 Mbps · ETA 12 s
+```
+Ultrahand fixes the toast box at 448 px wide (NOTIF_WIDTH), and the .notify format has no width key, so the fields are packed into these three rows instead of more lines. Uploads show `sys-ftpd · Uploading · left 3` with the bytes sent and speed on row 3 (FTP never reports the size of an upload before it ends).
+
+Speeds are shown in megabits per second (Mbps = 1e6 bit/s, the network convention); sizes stay in bytes (KB/MB/GB, 1024-based).
+
+Live updates need Ultrahand 2.7.0 or newer (older builds ignore `"update"` and time the toast out after its 5 s).
+sys-ftpd checks its `ovlmenu.ovl` for the live-notification key; on an older Ultrahand it simply posts a fresh toast with the current numbers whenever the old one has timed out, so the HUD stays on screen for the whole transfer.
+When the transfer ends it is rewritten once with a summary ("Finished file.nsp"), and Ultrahand times it out after five seconds. Dismiss it by hand and sys-ftpd stops updating it until the next transfer. If `/config/ultrahand/notifications` does not exist (Ultrahand not installed) or notifications are muted in Ultrahand, nothing is written that Ultrahand would show. The toast follows the official format documented in `ovl/lib/libultrahand/NOTIFICATIONS.md` ("update" live notifications).
+
+### Turning the HUD off
+
+Two ways, both changing the same key in `sdmc:/config/sys-ftpd/config.ini`:
+
+- On the overlay page: focus **On-screen toast** under the HUD heading and press A to flip it On/Off. The sysmodule re-reads the key every 2 seconds, so the change applies without rebooting (an active toast is taken down at once, and comes back if you flip it on again mid-transfer).
+- By hand, in `config.ini`:
+
+```
+[HUD]
+enabled:=1
+```
+
+`enabled:=1` (default) shows the toast while a transfer runs; `enabled:=0` turns the toast off entirely. The overlay page's status block is unaffected.
+
+### Overlay page for details
+
+
+An optional Tesla / Ultrahand overlay shows what the server is doing while a file moves:
+
+- state (downloading from the console or uploading to it)
+- progress bar and percentage
+- bytes done / total
+- file name and full path
+- speed
+- estimated time left
+- files left (estimated from the last directory listing the client fetched, plus the files already finished)
+
+Install: copy `sys-ftpd.ovl` to `/switch/.overlays/sys-ftpd.ovl` on the SD card, then open it from your overlay menu (Ultrahand or Tesla Menu, usually L + Down + Select). The page is laid out for Tesla's 448x720 overlay column (that is how wide Ultrahand draws overlays), so text wraps or is shortened with `...` to fit that width.
+
+How it works: while a file transfer is running, the sysmodule writes `sdmc:/config/sys-ftpd/status.bin` (a small fixed record, see `source/status.h`) every 250 ms, plus once when the transfer starts and once when it stops. The overlay reads that file 10 times a second and draws the HUD. There is no IPC between the two, so the overlay can be opened or closed at any time and sys-ftpd keeps serving without it.
+
+Build: from the `ovl` folder with devkitPro installed, run `make`. Output is `ovl/out/switch/.overlays/sys-ftpd.ovl`. The overlay is built with `ppkantorski/libultrahand`, vendored as a git submodule in `ovl/lib/libultrahand`.
+
+Limits worth knowing: FTP does not tell the server how big an upload (STOR) will be, so for uploads the total says unknown and the bar follows the bytes actually written. `files left` is an estimate from the last listing the client pulled in this session; clients that list lazily can make it jump.
 
 ## Performance
 
@@ -202,6 +272,7 @@ This fork stands on the work of others. Proper credit and links:
 - **[mtheall/ftpd](https://github.com/mtheall/ftpd)**. The original FTP app whose command set and behaviour sys-ftpd was modelled on.
 - **[UnderwaterOverground/tailscale-nx](https://github.com/UnderwaterOverground/tailscale-nx)**. Tailscale sysmodule and BSD MITM service that lets sys-ftpd be reached over a tailnet.
 - **[switchbrew/libnx](https://github.com/switchbrew/libnx)**. The libnx runtime this project is built with.
+- **[ppkantorski/Ultrahand-Overlay](https://github.com/ppkantorski/Ultrahand-Overlay)** and **[ppkantorski/libultrahand](https://github.com/ppkantorski/libultrahand)**. The overlay framework the status overlay is built with: an expanded libtesla (originally by WerWolv, [WerWolv/libtesla](https://github.com/WerWolv/libtesla)) plus libultra, used as a git submodule under `ovl/lib/libultrahand`.
 - All contributors in the upstream commit history (`cathery`, `jakibaki`, and the others listed by GitHub under contributors).
 
 ## License
