@@ -1,4 +1,5 @@
 build
+build_out.txt
 *.elf
 *.npdm
 *.nso

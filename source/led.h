@@ -11,3 +11,9 @@ void flash_led_pause();
 
 // Flash LED on FTP server unpause
 void flash_led_unpause();
+
+// Blink LED while a data transfer is in progress
+void flash_led_transfer();
+
+// Return LED to the connected (breathing) pattern when the transfer ends
+void flash_led_transfer_done();
