@@ -21,3 +21,9 @@ void ftp_exit(void);
 void ftp_post_exit(void);
 /*! True while any session is inside a data transfer, used to poll faster. */
 bool ftp_has_active_transfer(void);
+
+/*! Write the transfer status file the overlay reads (see status.h). */
+void ftp_status_publish(void);
+
+/*! Enable or disable the on-screen HUD toast ([HUD] enabled: in config.ini). */
+void ftp_set_hud_enabled(bool enabled);

@@ -262,6 +262,7 @@ static loop_status_t loop(loop_status_t (*callback)(void))
     while (true)
     {
         bool transfer_active = ftp_has_active_transfer();
+        ftp_status_publish();
 
         /* Controller LED: fast blink while bytes move, back to the normal
          * connected pattern when the transfer finishes. Driven on state
@@ -318,6 +319,11 @@ int main(int argc, char** argv)
     char transfer_led_buffer[8];
     ini_gets("LED", "transfer:", "1", transfer_led_buffer, sizeof(transfer_led_buffer), CONFIGPATH);
     g_transfer_led_enabled = (transfer_led_buffer[0] == '1');
+
+    // On-screen HUD toast while a transfer runs ([HUD] enabled:).
+    char hud_buffer[8];
+    ini_gets("HUD", "enabled:", "1", hud_buffer, sizeof(hud_buffer), CONFIGPATH);
+    ftp_set_hud_enabled(hud_buffer[0] == '1');
 
     initPads();
 

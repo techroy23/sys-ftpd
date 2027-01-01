@@ -6,3 +6,10 @@ build_out.txt
 *.nsp
 *.zip
 out/
+ovl/build/
+ovl/out/
+ovl/*.ovl
+ovl/*.elf
+ovl/*.nacp
+ovl/*.map
+ovl/build_out.txt
