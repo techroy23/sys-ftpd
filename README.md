@@ -1,5 +1,7 @@
 # sys-ftpd
 
+![sys-ftpd banner](assets/banner.png)
+
 A small FTP server that runs in the background on a Nintendo Switch. It starts
 with the console, keeps working while you play games, and lets you browse,
 upload and download files on the SD card from any computer on your network (or
